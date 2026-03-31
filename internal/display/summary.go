@@ -54,21 +54,29 @@ func PrintSessionSummary(session *storage.Session, steps []storage.Step) {
 
 	for _, s := range steps {
 		model := truncDisplay(s.Model, 18)
-		prompt := truncDisplay(s.UserPrompt, 28)
-		if prompt == "" {
-			prompt = colGray + "[tool results]" + colReset
+
+		// Padding aplicado antes das cores — ANSI codes inflam a contagem de runes
+		var promptFmt string
+		if s.UserPrompt == "" {
+			promptFmt = colGray + fmt.Sprintf("%-28s", "[tool results]") + colReset
+		} else {
+			promptFmt = fmt.Sprintf("%-28s", truncDisplay(s.UserPrompt, 28))
 		}
-		tools := truncDisplay(s.ToolCalls, 20)
-		if tools == "" {
-			tools = colGray + "—" + colReset
+
+		var toolsFmt string
+		if s.ToolCalls == "" {
+			toolsFmt = colGray + fmt.Sprintf("%-20s", "—") + colReset
+		} else {
+			toolsFmt = fmt.Sprintf("%-20s", truncDisplay(s.ToolCalls, 20))
 		}
+
 		totalTok := s.InputTokens + s.CacheReadInputTokens + s.CacheCreationInputTokens + s.OutputTokens
 
-		fmt.Printf("  %-4d  %-18s  %-28s  %-20s  %7s  %s$%.4f%s\n",
+		fmt.Printf("  %-4d  %-18s  %s  %s  %7s  %s$%.4f%s\n",
 			s.StepNumber,
 			model,
-			prompt,
-			tools,
+			promptFmt,
+			toolsFmt,
 			formatTokens(totalTok),
 			colGreen, s.CostUSD, colReset,
 		)

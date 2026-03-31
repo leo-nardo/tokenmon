@@ -14,6 +14,8 @@ import (
 	"github.com/tokenmon/tokenmon/internal/intercept"
 )
 
+var crlf = []byte("\r\n")
+
 // mitmConnect faz o handshake TLS com o cliente usando um cert falso,
 // conecta ao servidor real com TLS verdadeiro, e intercepta o tráfego.
 func (p *Proxy) mitmConnect(clientConn net.Conn, hostname string) {
@@ -75,21 +77,18 @@ func isMessagesEndpoint(req *http.Request) bool {
 func (p *Proxy) interceptRequest(req *http.Request, client net.Conn, server net.Conn) {
 	start := time.Now()
 
-	// Lê e armazena o body do request para extrair model e prompt
-	var reqBodyBuf bytes.Buffer
-	if req.Body != nil {
-		io.TeeReader(req.Body, &reqBodyBuf)
-		req.Body = io.NopCloser(io.TeeReader(req.Body, &reqBodyBuf))
-	}
-
 	// Lê o body inteiro (necessário para extrair model/prompt)
-	reqBody, err := io.ReadAll(req.Body)
-	if err != nil {
-		forwardRequest(req, client, server)
-		return
+	var reqBody []byte
+	if req.Body != nil {
+		var err error
+		reqBody, err = io.ReadAll(req.Body)
+		if err != nil {
+			forwardRequest(req, client, server)
+			return
+		}
+		req.Body = io.NopCloser(bytes.NewReader(reqBody))
+		req.ContentLength = int64(len(reqBody))
 	}
-	req.Body = io.NopCloser(bytes.NewReader(reqBody))
-	req.ContentLength = int64(len(reqBody))
 
 	// Extrai model e prompt do request
 	model, userPrompt := intercept.ExtractFromRequest(reqBody)
@@ -105,27 +104,37 @@ func (p *Proxy) interceptRequest(req *http.Request, client net.Conn, server net.
 	if err != nil {
 		return
 	}
+	defer resp.Body.Close()
 
-	// Captura o request-id do response
+	// Captura o request-id e encoding do response
 	requestID := resp.Header.Get("request-id")
 	encoding := resp.Header.Get("Content-Encoding")
 
-	// Escreve os headers do response para o cliente
-	resp.Write(client)
+	// Determina se a resposta usa chunked transfer (SSE sempre usa)
+	isChunked := len(resp.TransferEncoding) > 0 && resp.TransferEncoding[0] == "chunked"
 
-	// Lê o body e intercepta o SSE
+	// Escreve apenas os headers do response para o cliente
+	// (o body é encaminhado manualmente abaixo, com chunked re-encoding)
+	writeRespHeaders(client, resp)
+
+	// Lê o body em chunks: encaminha ao cliente com chunked encoding e parseia SSE
 	sseState := &intercept.SSEState{}
 	parser := intercept.NewSSEParser(encoding)
 
-	// Lê o body em chunks, parseia SSE e encaminha ao cliente simultaneamente
 	buf := make([]byte, 32*1024)
 	for {
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
 			chunk := buf[:n]
-			// Encaminha ao cliente
-			client.Write(chunk)
-			// Parseia o SSE
+			// Re-codifica como chunked para o cliente (se o original era chunked)
+			if isChunked {
+				fmt.Fprintf(client, "%x\r\n", n)
+				client.Write(chunk)
+				client.Write(crlf)
+			} else {
+				client.Write(chunk)
+			}
+			// Parseia o SSE para extração de tokens
 			events := parser.Feed(chunk)
 			for _, ev := range events {
 				sseState.ProcessEvent(ev)
@@ -136,7 +145,10 @@ func (p *Proxy) interceptRequest(req *http.Request, client net.Conn, server net.
 		}
 	}
 
-	// Finaliza o parser
+	// Finaliza o chunked encoding e o parser
+	if isChunked {
+		client.Write([]byte("0\r\n\r\n"))
+	}
 	events := parser.Close()
 	for _, ev := range events {
 		sseState.ProcessEvent(ev)
@@ -153,6 +165,21 @@ func (p *Proxy) interceptRequest(req *http.Request, client net.Conn, server net.
 		}
 		logStep(cd, cost, durationMs)
 	}
+}
+
+// writeRespHeaders escreve apenas a linha de status e os headers do response para o cliente.
+// Transfer-Encoding é restaurado manualmente (Go remove do resp.Header ao parsear).
+func writeRespHeaders(w io.Writer, resp *http.Response) {
+	proto := resp.Proto
+	if proto == "" {
+		proto = "HTTP/1.1"
+	}
+	fmt.Fprintf(w, "%s %s\r\n", proto, resp.Status)
+	if len(resp.TransferEncoding) > 0 {
+		fmt.Fprintf(w, "Transfer-Encoding: %s\r\n", strings.Join(resp.TransferEncoding, ", "))
+	}
+	resp.Header.Write(w)
+	fmt.Fprintf(w, "\r\n")
 }
 
 // forwardRequest encaminha um request sem interceptação.

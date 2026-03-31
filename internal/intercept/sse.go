@@ -11,95 +11,47 @@ import (
 // SSEParser mantém estado entre chunks de um mesmo stream SSE.
 // Necessário porque chunks podem chegar no meio de um evento.
 type SSEParser struct {
-	buf        strings.Builder
-	decomp     io.ReadCloser   // gzip decompressor (nil se sem compressão)
-	decompPipe *io.PipeWriter  // pipe para alimentar o decompressor
+	buf    strings.Builder
+	raw    []byte // para gzip: acumula bytes comprimidos
+	isGzip bool
 }
 
-// NewSSEParser cria um parser para o encoding dado ("gzip", "deflate" ou "").
+// NewSSEParser cria um parser para o encoding dado ("gzip" ou "").
 func NewSSEParser(encoding string) *SSEParser {
-	p := &SSEParser{}
-
-	switch {
-	case strings.Contains(encoding, "gzip"):
-		pr, pw := io.Pipe()
-		p.decompPipe = pw
-		// Inicia gzip reader no pipe — vai bloquear até dados chegarem
-		go func() {
-			gz, err := gzip.NewReader(pr)
-			if err != nil {
-				pr.CloseWithError(err)
-				return
-			}
-			p.decomp = gz
-		}()
-		// Dá tempo para o goroutine iniciar o gzip.NewReader
-		// (na prática o primeiro chunk resolve isso)
-	}
-
-	return p
+	return &SSEParser{isGzip: strings.Contains(encoding, "gzip")}
 }
 
 // Feed recebe um chunk cru (possivelmente comprimido) e retorna eventos SSE completos.
+// Para gzip: acumula bytes; eventos só chegam no Close().
+// Para plain text: retorna eventos imediatamente.
 // O chunk original não é modificado — deve ser encaminhado ao cliente como está.
 func (p *SSEParser) Feed(chunk []byte) []SSEEvent {
 	if len(chunk) == 0 {
-		return p.flush()
+		return nil
 	}
-
-	var text string
-
-	if p.decompPipe != nil {
-		// Alimenta o pipe e lê o decomprimido
-		p.decompPipe.Write(chunk)
-		text = p.readDecompressed()
-	} else {
-		text = string(chunk)
+	if p.isGzip {
+		p.raw = append(p.raw, chunk...)
+		return nil
 	}
-
-	return p.parse(text)
-}
-
-// Close finaliza o parser e retorna eventos restantes.
-func (p *SSEParser) Close() []SSEEvent {
-	if p.decompPipe != nil {
-		p.decompPipe.Close()
-		if p.decomp != nil {
-			remaining := p.readDecompressed()
-			if remaining != "" {
-				return p.parse(remaining)
-			}
-		}
-	}
-	return p.flush()
-}
-
-// readDecompressed lê todos os bytes disponíveis no decompressor sem bloquear.
-func (p *SSEParser) readDecompressed() string {
-	if p.decomp == nil {
-		return ""
-	}
-	var out bytes.Buffer
-	buf := make([]byte, 4096)
-	for {
-		n, err := p.decomp.Read(buf)
-		if n > 0 {
-			out.Write(buf[:n])
-		}
-		if err != nil {
-			break
-		}
-	}
-	return out.String()
-}
-
-// parse extrai eventos SSE completos do buffer.
-func (p *SSEParser) parse(text string) []SSEEvent {
-	p.buf.WriteString(text)
+	p.buf.WriteString(string(chunk))
 	return p.extractEvents()
 }
 
-func (p *SSEParser) flush() []SSEEvent {
+// Close finaliza o parser, descomprime gzip se necessário, e retorna eventos restantes.
+func (p *SSEParser) Close() []SSEEvent {
+	if p.isGzip && len(p.raw) > 0 {
+		gz, err := gzip.NewReader(bytes.NewReader(p.raw))
+		if err != nil {
+			return nil
+		}
+		defer gz.Close()
+		data, err := io.ReadAll(gz)
+		if err != nil {
+			return nil
+		}
+		p.buf.WriteString(string(data))
+		p.raw = nil
+	}
 	return p.extractEvents()
 }
 

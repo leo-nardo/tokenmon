@@ -2,6 +2,7 @@ package intercept
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 )
 
@@ -154,10 +155,26 @@ func (s *SSEState) ProcessEvent(ev SSEEvent) {
 	}
 
 	switch base.Type {
+	case "message_start":
+		// Captura input tokens e cache tokens (vêm no início do stream)
+		var e messageStartEvent
+		if err := json.Unmarshal([]byte(ev.Data), &e); err == nil {
+			if s.Usage == nil {
+				s.Usage = &usageData{}
+			}
+			s.Usage.InputTokens = e.Message.Usage.InputTokens
+			s.Usage.CacheReadInputTokens = e.Message.Usage.CacheReadInputTokens
+			s.Usage.CacheCreationInputTokens = e.Message.Usage.CacheCreationInputTokens
+		}
+
 	case "message_delta":
+		// Captura output tokens e stop reason (vêm no final do stream)
 		var e messageDeltaEvent
 		if err := json.Unmarshal([]byte(ev.Data), &e); err == nil {
-			s.Usage = &e.Usage
+			if s.Usage == nil {
+				s.Usage = &usageData{}
+			}
+			s.Usage.OutputTokens = e.Usage.OutputTokens
 			s.StopReason = e.Delta.StopReason
 		}
 
