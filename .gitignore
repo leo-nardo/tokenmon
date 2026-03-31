@@ -1,0 +1,4 @@
+bin/
+tokenmon
+*.db
+go.sum
