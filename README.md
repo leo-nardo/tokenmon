@@ -1,105 +1,147 @@
 # tokenmon
 
-Monitor de tokens e custos para CLIs de IA, especialmente o Claude Code.
+> Know exactly what your AI agent is spending — before your cloud bill does.
 
-## Como funciona
+**tokenmon** wraps any AI CLI and shows you a live cost breakdown for every API call: tokens in, tokens out, cache hits, tools used, and total cost in USD. No code changes. No API keys. No configuration.
 
-O tokenmon age como um **proxy HTTPS local com MITM** (Man-in-the-Middle). Ao envolver qualquer CLI de IA com o `tokenmon`, ele:
+```
+$ tokenmon claude
+[tokenmon] proxy at 127.0.0.1:54231 | session a3f2b1c8
 
-1. Sobe um proxy HTTP local em uma porta aleatória
-2. Gera e instala um certificado CA local (armazenado em `~/.tokenmon/`)
-3. Configura as variáveis de ambiente do processo filho (`HTTPS_PROXY`, `SSL_CERT_FILE`) para que o tráfego passe pelo proxy
-4. Intercepta as chamadas HTTPS para `api.anthropic.com`
-5. Lê o stream SSE da resposta para extrair tokens, ferramentas usadas e custo
-6. Persiste tudo em um banco SQLite local (`~/.tokenmon/tokenmon.db`)
-7. Exibe um resumo no terminal ao encerrar a sessão
+... your normal Claude Code session ...
 
-Todo tráfego para outros hosts é tunelado de forma transparente, sem inspeção.
+  ╭─────────────────────────────────────────────────────────╮
+  │  tokenmon — Session ended                               │
+  ╰─────────────────────────────────────────────────────────╯
 
-## Instalação
+  Command    claude
+  Duration   4m32s
+  Steps      7
+  Cost       $0.0842
+
+  Step  Model               Prompt                         Tools                 Tokens    Cost
+  ──────────────────────────────────────────────────────────────────────────────────────────────
+  1     claude-sonnet-4-6   add JWT authentication         —                     12.3k   $0.0124
+  2     claude-sonnet-4-6   [tool results]                 Read(src/auth.go)     38.1k   $0.0312
+  3     claude-sonnet-4-6   [tool results]                 Write(src/auth.go)    41.2k   $0.0198
+  4     claude-sonnet-4-6   looks good, now add tests      —                      9.8k   $0.0089
+  5     claude-sonnet-4-6   [tool results]                 Bash(go test ./...)   43.7k   $0.0219
+  ...
+
+  Cache covered 71% of input — estimated savings of $0.0187
+  Session ID: a3f2b1c8
+```
+
+---
+
+## What it does today
+
+- **Intercepts every `/v1/messages` call** made by Claude Code (or any Anthropic-based CLI)
+- **Captures tokens** — new input, cache read, cache creation, and output — per API call
+- **Calculates cost in USD** using current Anthropic pricing for Opus, Sonnet, and Haiku
+- **Tracks tool calls** with readable summaries: `Read(/src/main.go)`, `Bash(go test ./...)`, `Write(/auth.go)`
+- **Persists history** to a local SQLite database at `~/.tokenmon/tokenmon.db`
+- **Shows cache efficiency** — how much of your input came from the prompt cache and how much you saved
+
+Everything runs locally. No data leaves your machine.
+
+---
+
+## Install
 
 ```bash
-git clone https://github.com/tokenmon/tokenmon
+git clone https://github.com/tokenmon/tokenmon-go
 cd tokenmon-go
 go install ./cmd/tokenmon
 ```
 
-## Uso
+Requires Go 1.22+. The first run generates a local CA certificate at `~/.tokenmon/ca.crt` — this is what allows tokenmon to inspect HTTPS traffic.
+
+---
+
+## Usage
 
 ```bash
-# Executa um CLI com monitoramento ativo
+# Run any AI CLI with monitoring
 tokenmon claude
+tokenmon claude --continue
 
-# Lista as últimas 20 sessões
+# List the last 20 sessions
 tokenmon show
 
-# Detalha as etapas de uma sessão (aceita prefixo do ID)
+# Inspect a specific session (accepts ID prefix)
 tokenmon show a3f2
 ```
 
-## O que é monitorado
+That's it. tokenmon sets up a local HTTPS proxy, injects the certificate into the child process environment, and tears everything down when the session ends.
 
-Por chamada à API (`/v1/messages`), o tokenmon captura:
+---
 
-| Campo | Descrição |
-|---|---|
-| Modelo | Ex: `claude-sonnet-4-6` |
-| Prompt | Último texto enviado pelo usuário (truncado em 300 chars) |
-| Ferramentas | `Read(/src/main.go)`, `Write(/auth.go)`, `Bash(ls -la)` etc. |
-| Tokens de entrada | Tokens novos no contexto |
-| Cache read | Tokens lidos do cache de prompt |
-| Cache creation | Tokens gravados no cache |
-| Tokens de saída | Tokens gerados pelo modelo |
-| Custo (USD) | Calculado com base na tabela de preços do modelo |
-| Duração | Tempo de resposta em ms |
-| Stop reason | `end_turn`, `tool_use` etc. |
+## How it works
 
-## Tabela de preços usada
+tokenmon acts as a **local HTTPS MITM proxy**. When you run `tokenmon <cmd>`:
 
-| Modelo | Input | Cache read | Cache write | Output |
+1. A local TCP proxy starts on a random port
+2. A local CA certificate is generated and stored at `~/.tokenmon/`
+3. The child process environment is configured with `HTTPS_PROXY` and `SSL_CERT_FILE`
+4. All traffic to `api.anthropic.com` is intercepted and its SSE stream parsed
+5. Tokens, tool calls, and cost are extracted and saved to SQLite
+6. A summary is printed when the session ends
+
+All other traffic is tunneled transparently without inspection.
+
+---
+
+## Pricing table
+
+| Model | Input | Cache read | Cache write | Output |
 |---|---|---|---|---|
-| claude-opus | $15,00/M | $1,50/M | $18,75/M | $75,00/M |
-| claude-sonnet | $3,00/M | $0,30/M | $3,75/M | $15,00/M |
-| claude-haiku | $0,80/M | $0,08/M | $1,00/M | $4,00/M |
+| claude-opus | $15.00/M | $1.50/M | $18.75/M | $75.00/M |
+| claude-sonnet | $3.00/M | $0.30/M | $3.75/M | $15.00/M |
+| claude-haiku | $0.80/M | $0.08/M | $1.00/M | $4.00/M |
 
-## Exemplo de saída
+---
 
-```
-  ╭─────────────────────────────────────────────────────────╮
-  │  tokenmon — Sessão encerrada                            │
-  ╰─────────────────────────────────────────────────────────╯
+## Data captured per API call
 
-  Comando    claude
-  Duração    4m32s
-  Etapas     7
-  Custo      $0.0842
+| Field | Description |
+|---|---|
+| Model | e.g. `claude-sonnet-4-6` |
+| Prompt | Last user message (truncated to 300 chars) |
+| Tools | `Read(/src/main.go)`, `Bash(ls -la)`, etc. |
+| Input tokens | New tokens added to context |
+| Cache read | Tokens served from prompt cache |
+| Cache write | Tokens written to prompt cache |
+| Output tokens | Tokens generated by the model |
+| Cost (USD) | Calculated against the pricing table |
+| Duration | Response time in ms |
+| Stop reason | `end_turn`, `tool_use`, etc. |
 
-  Etapa  Modelo               Prompt                         Ferramentas           Tokens    Custo
-  ─────────────────────────────────────────────────────────────────────────────────────────────────
-  1      claude-sonnet-4-6    adiciona autenticação JWT       —                     12.3k   $0.0124
-  2      claude-sonnet-4-6    [tool results]                  Read(src/auth.go)     38.1k   $0.0312
-  ...
+---
 
-  Cache cobriu 71% do input — economia estimada de $0.0187
-  ID da sessão: a3f2b1c8
-```
-
-## Arquitetura
+## Project structure
 
 ```
-cmd/tokenmon/        — entrypoint e comandos (run, show)
+cmd/tokenmon/        — entrypoint and commands (run, show)
 internal/
-  cert/              — geração e carregamento da CA local
-  proxy/             — servidor proxy TCP com CONNECT/MITM
-  intercept/         — parsing do request Anthropic e do stream SSE
-  storage/           — banco SQLite (sessions + steps)
-  display/           — renderização no terminal
-  runner/            — execução do processo filho com env configurado
+  cert/              — local CA generation and loading
+  proxy/             — TCP proxy server with CONNECT/MITM
+  intercept/         — Anthropic request and SSE stream parsing
+  storage/           — SQLite persistence (sessions + steps)
+  display/           — terminal rendering
+  runner/            — child process execution with injected env
 ```
 
-## Dados locais
+---
 
-Todos os dados ficam em `~/.tokenmon/`:
+## Status
 
-- `tokenmon.db` — banco SQLite com histórico de sessões e etapas
-- `ca.crt` / `ca.key` — certificado CA local usado pelo MITM
+tokenmon is **early but functional**. It works with Claude Code today. Rough edges exist.
+
+Planned next:
+- `tokenmon stats` — aggregated cost by model/period
+- Configurable pricing (via `~/.tokenmon/prices.yaml`)
+- `tokenmon clean` — prune old sessions
+- Homebrew formula and pre-built binaries
+
+Contributions welcome.
